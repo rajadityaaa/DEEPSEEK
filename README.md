@@ -1,446 +1,210 @@
-# Mini DeepSeek-MoE: a Mixture-of-Experts language model trained from scratch 
+# Mini DeepSeek-Inspired Mixture of Experts (MoE) Language Model
 
-This project builds a small, **DeepSeek-inspired Mixture-of-Experts (MoE)** language model in plain
-PyTorch. It trains the model **from randomly initialized weights** on the
-[TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories) dataset, on a single Google Colab
-**T4 GPU (16 GB)**.
+[![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
+[![PyTorch](https://img.shields.io/badge/PyTorch-2.2%2B-ee4c2c.svg)](https://pytorch.org/)
+[![Dataset](https://img.shields.io/badge/Dataset-TinyStories-yellow.svg)](https://huggingface.co/datasets/roneneldan/TinyStories)
+[![Hardware](https://img.shields.io/badge/GPU-Colab%20Tesla%20T4%20(16GB)-green.svg)](https://colab.research.google.com/)
 
-The goal is educational: implement the main building blocks of a modern LLM by hand (RoPE, RMSNorm,
-SwiGLU, sliding-window attention, sparse expert routing with a shared expert, and load balancing).
-Then train the model end to end, generate text with it, and look at how the router sends tokens to experts.
+**Repository:** [https://github.com/rajadityaaa/DEEPSEEK](https://github.com/rajadityaaa/DEEPSEEK)
 
-> **Note:** this is a small model *inspired by* DeepSeek's MoE design. It is **not** a reproduction of
-> DeepSeek-V3/V4. The GPT-2 tokenizer is used only to turn text into token IDs. **No GPT-2 weights are
-> loaded.**
+This project implements a compact, decoder-only Transformer language model with a **DeepSeek-inspired Mixture of Experts (MoE)** architecture in PyTorch. Trained from randomly initialized weights on the [TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories) dataset using a single Google Colab Tesla T4 GPU (16 GB), the codebase demonstrates core modern LLM building blocks—RoPE, RMSNorm, SwiGLU, hybrid sliding-window/causal attention, sparse Top-2 routing with a shared expert, and auxiliary load-balancing loss—in a clean, readable implementation.
+
+> **Scope Note:** This is an educational implementation inspired by DeepSeek's MoE design, not a reproduction of DeepSeek-V3 or DeepSeek-V4. The GPT-2 BPE tokenizer is used solely for text-to-ID conversion; no pretrained GPT-2 weights are loaded.
 
 ---
 
-## Table of contents
+## Table of Contents
 
-1. [What I built](#what-i-built)
-2. [Project structure](#project-structure)
-3. [Model architecture](#model-architecture)
-4. [Mixture of Experts (MoE) in detail](#mixture-of-experts-moe-in-detail)
-5. [Training pipeline](#training-pipeline)
-6. [Fitting into a 16 GB T4](#fitting-into-a-16-gb-t4)
-7. [Text generation](#text-generation)
-8. [Inspecting the router](#inspecting-the-router)
-9. [How to run (Google Colab)](#how-to-run-google-colab)
-10. [Results](#results)
-11. [What this project does not implement](#what-this-project-does-not-implement)
-12. [References](#references)
+1. [Project Structure](#project-structure)
+2. [Architecture Overview](#architecture-overview)
+3. [Technical Architecture](#technical-architecture)
+4. [Model Specifications](#model-specifications)
+5. [Training and Evaluation](#training-and-evaluation)
+6. [Installation and Execution](#installation-and-execution)
+7. [Results and Demonstration](#results-and-demonstration)
+8. [Limitations and Future Improvements](#limitations-and-future-improvements)
+9. [Credits and Acknowledgements](#credits-and-acknowledgements)
 
 ---
 
-## What I built
+## Project Structure
 
-- A **decoder-only Transformer language model** written from scratch in PyTorch (`model.py`).
-- A **sparse Mixture-of-Experts feed-forward layer** in every Transformer block. Each layer has 4
-  routed experts, the router picks the Top-2 for each token, and 1 shared expert is always on.
-- **Hybrid attention:** layers alternate between **sliding-window attention** (each token sees only the
-  last 64 tokens) and **full causal attention**.
-- **Modern LLM components:** RMSNorm (pre-norm), Rotary Position Embeddings (RoPE), SwiGLU activations,
-  and tied input/output embeddings.
-- An **auxiliary load-balancing loss** that keeps the router from sending every token to the same expert.
-- A **memory-efficient training script** (`train.py`) for a 16 GB GPU, using FP16 mixed precision,
-  gradient scaling, gradient checkpointing, gradient accumulation, and gradient clipping.
-- A **text generation script** (`generate.py`) with temperature and top-k sampling.
-- A **router inspection tool** (`inspect_router.py`) that prints which experts each token was sent to
-  in every layer.
-- A **Colab notebook** (`Mini_DeepSeek_MoE_T4.ipynb`) that runs the full workflow.
-
----
-
-## Project structure
-
-```
-mini_deepseek_moe_t4/
-├── model.py                     # The model: RMSNorm, RoPE, attention, SwiGLU experts, SparseMoE, Transformer
-├── train.py                     # Data loading, tokenization, training loop, evaluation, checkpointing
-├── generate.py                  # Load a checkpoint and generate text (temperature + top-k sampling)
-├── inspect_router.py            # Print Top-K expert choices per token, per layer
-├── Mini_DeepSeek_MoE_T4.ipynb   # Colab notebook: install → smoke test → train → generate → inspect
-├── requirements.txt             # torch, transformers, datasets, numpy, tqdm
-└── README.md
+```text
+DEEPSEEK/
+├── model.py                     # RMSNorm, RoPE, CausalSelfAttention, SwiGLUExpert, SparseMoE, MiniDeepSeekMoE
+├── train.py                     # TinyStories tokenization, FP16 training loop, validation, checkpointing
+├── generate.py                  # Autoregressive text generation (temperature + top-k sampling)
+├── inspect_router.py            # Per-layer, per-token Top-K expert routing inspection
+├── Mini_DeepSeek_MoE_T4.ipynb   # Google Colab notebook for end-to-end execution
+├── requirements.txt             # Python dependencies
+└── README.md                    # Project documentation
 ```
 
 ---
 
-## Model architecture
+## Architecture Overview
 
-### Configuration
+The model (`MiniDeepSeekMoE` in `model.py`) is a 6-layer pre-norm decoder-only Transformer. Each layer pairs causal self-attention (alternating between local sliding-window attention and full causal attention) with a sparse Mixture-of-Experts feed-forward block.
 
-| Setting | Value |
+```mermaid
+flowchart TD
+    A["Input Tokens [B, T]"] --> B["Token Embeddings [B, T, 256] (Weight-Tied)"]
+    B --> C["Transformer Layers (6x Pre-Norm Blocks)"]
+
+    subgraph Block ["Inside Each Transformer Block"]
+        direction TB
+        N1["RMSNorm"] --> ATT["Causal Self-Attention + RoPE<br/>(Even layers: 64-token window | Odd layers: full causal)"]
+        ATT --> R1["Residual Add"]
+        R1 --> N2["RMSNorm"]
+        N2 --> MOE["MoE Routing: Linear (256 → 4) → sqrt(softplus(logits))"]
+        MOE --> TOP2["Top-2 Routed SwiGLU Experts<br/>(Sparse Dispatch + Weighted Sum)"]
+        N2 --> SH["1 Shared SwiGLU Expert<br/>(Always Active)"]
+        TOP2 --> SUM["Combine Outputs"]
+        SH --> SUM
+        SUM --> R2["Residual Add"]
+    end
+
+    C --> Block
+    Block --> FN["Final RMSNorm"]
+    FN --> OP["Output Projection (LM Head, Tied with Embeddings) [B, T, 50257]"]
+    OP --> NTP["Next Token Prediction (Logits + Mean Aux Loss)"]
+```
+
+---
+
+## Technical Architecture
+
+### 1. Decoder-Only Transformer
+The backbone (`MiniDeepSeekMoE`) embeds token IDs into 256-dimensional vectors, passes them through 6 `TransformerBlock` layers using pre-norm residual connections (`x = x + sublayer(RMSNorm(x))`), applies a final `RMSNorm`, and projects back to the vocabulary logits. Input embeddings and `lm_head` share weights (`lm_head.weight = token_embedding.weight`), saving 12.87M parameters.
+
+### 2. RMSNorm
+`RMSNorm` normalizes hidden states by their root-mean-square without subtracting the mean or adding a bias term, reducing computation compared to LayerNorm. Calculations are cast to FP32 internally (`x.float()`) for numerical stability under FP16 mixed precision.
+
+### 3. Rotary Positional Embeddings (RoPE)
+`apply_rope` encodes relative token positions by rotating pairs of query and key dimensions by position-dependent angles (base `10000`, computed in FP32). This eliminates the need for learned positional embedding tables.
+
+### 4. Sliding-Window and Full Causal Attention
+`CausalSelfAttention` projects `x` into Q, K, and V across 8 heads (`head_dim = 32`), applies RoPE to Q and K, and computes attention via `F.scaled_dot_product_attention`. Layers alternate attention patterns:
+- **0-indexed even layers (0, 2, 4):** Sliding-window causal attention (`window_size = 64`), restricting each token to itself and the preceding 63 tokens via an explicit boolean mask.
+- **0-indexed odd layers (1, 3, 5):** Full causal attention (`is_causal=True`) over the entire context window.
+
+### 5. SwiGLU Activation
+Each expert (`SwiGLUExpert`) uses a gated feed-forward network with no biases:
+$$\text{Expert}(x) = W_{\text{down}}\big(\text{SiLU}(W_{\text{gate}}x) \odot W_{\text{up}}x\big)$$
+mapping `256 → 512 → 256`.
+
+### 6. Mixture of Experts (MoE) & Top-2 Routing
+`SparseMoE` replaces the standard dense FFN in every Transformer block:
+- A bias-free linear router (`256 → 4`) scores each token across 4 routed experts.
+- Logits are transformed via an affinity function `torch.sqrt(F.softplus(router_logits.float()))`, and `torch.topk(..., k=2)` selects the top 2 experts per token.
+- The top-2 affinity values are normalized to sum to 1 (`top_weights`).
+
+### 7. Shared Expert
+Alongside the 4 routed experts, `SparseMoE` includes 1 always-active `shared_expert` (`SwiGLUExpert`) that processes every token. Its output is summed with the weighted routed expert outputs, allowing the shared expert to capture common syntactic/linguistic patterns while routed experts specialize.
+
+### 8. Sparse Expert Computation
+Rather than running all experts on all tokens and masking, `SparseMoE` groups tokens by assigned expert using `torch.where(top_indices == expert_id)` and `index_select`. Experts with zero assigned tokens are skipped, and outputs are accumulated back via `index_add`.
+
+### 9. Auxiliary Load-Balancing Loss
+To prevent router collapse (where all tokens route to a single expert), each `SparseMoE` layer computes a Switch-Transformer-style auxiliary loss:
+$$\mathcal{L}_{\text{aux}} = N \sum_{i=1}^{N} f_i \cdot P_i$$
+where $N = 4$ is the number of routed experts, $f_i$ is the fraction of Top-K slots assigned to expert $i$, and $P_i$ is the mean router softmax probability for expert $i$. The mean auxiliary loss across all 6 layers is added to the language modeling loss with coefficient `0.01`.
+
+---
+
+## Model Specifications
+
+All values below are verified directly against `model.py` and `train.py`:
+
+| Parameter / Component | Value |
 |---|---|
-| Model type | Decoder-only Transformer with sparse MoE FFN layers |
-| Vocabulary | 50,257 (GPT-2 BPE tokenizer) |
-| Hidden size (`d_model`) | 256 |
-| Transformer layers | 6 |
-| Attention heads | 8 (head dim = 32) |
-| Expert FFN hidden size (`d_ff`) | 512 |
-| Routed experts per layer | 4 |
-| Experts active per token (Top-K) | 2 |
-| Shared experts per layer | 1 (always active) |
-| Context length | 256 tokens |
-| Sliding window (even layers) | 64 tokens |
-| Position encoding | RoPE (base 10,000) |
-| Normalization | RMSNorm, pre-norm |
-| Embeddings | Input embedding and LM head share weights |
+| Architecture | Decoder-only Transformer with Sparse MoE |
+| Total Parameters | 26,244,608 (~26.24M) |
+| Active Parameters per Token | ~21.53M (embeddings + attention + 2 routed + 1 shared expert) |
+| Transformer Layers (`n_layers`) | 6 |
+| Embedding Dimension (`d_model`) | 256 |
+| Attention Heads (`n_heads`) | 8 (`head_dim = 32`) |
+| Expert FFN Hidden Dimension (`d_ff`) | 512 (SwiGLU) |
+| Routed Experts per Layer (`num_experts`) | 4 |
+| Active Routed Experts per Token (`top_k`) | 2 |
+| Shared Experts per Layer | 1 (always active) |
+| Context Length (`max_seq_len`) | 256 tokens |
+| Sliding Window Size | 64 tokens (alternating layers) |
+| Vocabulary Size | 50,257 (GPT-2 BPE tokenizer, weight-tied) |
 | Dropout | 0.0 |
-
-### Parameter count
-
-| Component | Parameters |
-|---|---|
-| Token embedding (shared with LM head) | 12,865,792 |
-| Attention per layer (QKV + output projection) | 262,144 |
-| One SwiGLU expert | 393,216 |
-| One full layer (attention + router + 5 experts + 2 norms) | 2,229,760 |
-| **Total (6 layers)** | **~26.2M** |
-| **Active per token** (2 routed + 1 shared expert) | **~21.5M** |
-
-Almost half of the parameters are in the embedding table, because the GPT-2 vocabulary is large compared
-with `d_model = 256`. Of the 6 × 5 = 30 experts, only 6 × 3 = 18 run for any given token.
-
-### Overall flow
-
-```mermaid
-flowchart TD
-    A["Input text"] --> B["GPT-2 tokenizer → token IDs  [B, T]"]
-    B --> C["Token embedding  [B, T, 256]"]
-    C --> L0["Block 1: sliding-window attention + MoE"]
-    L0 --> L1["Block 2: full causal attention + MoE"]
-    L1 --> L2["Block 3: sliding-window attention + MoE"]
-    L2 --> L3["Block 4: full causal attention + MoE"]
-    L3 --> L4["Block 5: sliding-window attention + MoE"]
-    L4 --> L5["Block 6: full causal attention + MoE"]
-    L5 --> N["Final RMSNorm"]
-    N --> H["LM head (tied with embedding)  [B, T, 50257]"]
-    H --> O["Next-token logits"]
-```
-
-### Inside one Transformer block
-
-Each block uses the **pre-norm residual** design (`TransformerBlock` in `model.py`):
-
-```
-x = x + Attention(RMSNorm(x))
-x = x + MoE(RMSNorm(x))          # MoE also returns an auxiliary balancing loss
-```
-
-```mermaid
-flowchart LR
-    X["x"] --> N1["RMSNorm"] --> ATT["Causal self-attention<br/>(RoPE, window or full)"] --> P1(("+"))
-    X --> P1
-    P1 --> N2["RMSNorm"] --> MOE["Sparse MoE<br/>(Top-2 of 4 + shared)"] --> P2(("+"))
-    P1 --> P2
-    P2 --> Y["output"]
-```
-
-### Components
-
-**RMSNorm** (`RMSNorm`): normalizes each vector by its root-mean-square and multiplies it by a learned
-scale. Unlike LayerNorm it does not subtract the mean and has no bias. The calculation runs in FP32 for
-stability, even when the model runs in FP16.
-
-**Rotary Position Embeddings** (`apply_rope`): attention by itself does not know word order. RoPE rotates
-each pair of dimensions in the query and key vectors by an angle that depends on the token's position.
-The dot product between a query and a key then depends on how far apart the two tokens are. Nothing is
-learned and no position embedding table is needed.
-
-**Causal self-attention** (`CausalSelfAttention`):
-- One linear layer produces Q, K and V. These are split into 8 heads of size 32.
-- RoPE is applied to Q and K.
-- Attention uses PyTorch's fused `F.scaled_dot_product_attention`, which runs FlashAttention or
-  memory-efficient kernels when they are available.
-- **Hybrid attention pattern:**
-  - **Even layers (1, 3, 5): sliding-window attention.** Each token sees only itself and the previous
-    63 tokens. The model builds a boolean mask: `k_pos <= q_pos and k_pos >= q_pos - 63`.
-  - **Odd layers (2, 4, 6): full causal attention.** Each token sees every earlier token
-    (`is_causal=True`).
-  - Local layers are cheap and focus on nearby context. Global layers keep long-range information
-    flowing. Long-context models use the same mix of local and global layers.
-
-**SwiGLU expert** (`SwiGLUExpert`): every expert, including the shared one, is a gated feed-forward
-network:
-
-```
-Expert(x) = W_down( SiLU(W_gate x) ⊙ W_up x )      # 256 → 512 → 256
-```
-
-**Weight tying and initialization:** the output layer (`lm_head`) reuses the token embedding matrix,
-which saves 12.9M parameters. All linear and embedding weights start from `N(0, 0.02)`.
+| Training Dataset | `roneneldan/TinyStories` (first 100,000 stories) |
+| Training Environment | Google Colab Tesla T4 (16 GB VRAM) |
 
 ---
 
-## Mixture of Experts (MoE) in detail
+## Training and Evaluation
 
-This is the main idea of the project, implemented in `SparseMoE` in `model.py`.
+### Training Pipeline (`train.py`)
+1. **Dataset Preprocessing & Tokenization:** Loads the first `100,000` stories from `roneneldan/TinyStories`, tokenizes each with the GPT-2 tokenizer (`max_length=512`, appending `eos_token_id`), and concatenates them into a flat `int32` token stream (`21,621,154` tokens in the recorded run) to halve host RAM usage. The stream is split **95% train / 5% validation**.
+2. **Optimizer & Learning Rate:** `AdamW` with a constant learning rate of `3e-4`, $\beta_1 = 0.9$, $\beta_2 = 0.95$, and weight decay `0.1`.
+3. **Gradient Accumulation:** Micro-batch size of `4` sequences (`seq_len = 256`) with `4` gradient accumulation steps, yielding an effective batch size of `16` sequences (`4,096` tokens per optimizer step) for `2,000` steps (~8.19M tokens seen).
+4. **Mixed Precision & Memory Optimization:** Uses `torch.autocast` (`float16`) with `GradScaler`, gradient clipping at max norm `1.0`, TF32 matmul enabled, and PyTorch gradient checkpointing (`use_reentrant=False`) across Transformer blocks.
+5. **Loss Function:** Cross-entropy loss (computed in FP32) plus `0.01 * aux_loss`.
+6. **Validation Process:** Every `250` steps, `evaluate()` averages the total loss (`lm_loss + 0.01 * aux_loss`) over `20` random batches from both train and validation splits and computes validation perplexity (`exp(val_loss)`).
 
-### Why MoE?
-
-A normal Transformer runs the **same** feed-forward network for every token. An MoE layer contains
-**several** feed-forward networks ("experts"), and a small **router** chooses which ones each token uses.
-The model can therefore hold more parameters (more capacity) while each token only pays the compute cost
-of a few experts. DeepSeek, Mixtral and Switch Transformer are all built on this idea.
-
-### DeepSeek-style design: routed experts plus a shared expert
-
-```mermaid
-flowchart TD
-    T["Token vector x  (256-d)"] --> R["Router: Linear 256 → 4"]
-    R --> S["Affinity = sqrt(softplus(logits))"]
-    S --> K["Top-2 selection"]
-    K --> W["Normalize the 2 scores so they sum to 1"]
-    T --> E0["Expert 0"]
-    T --> E1["Expert 1"]
-    T --> E2["Expert 2"]
-    T --> E3["Expert 3"]
-    T --> SH["Shared expert (always on)"]
-    W -. "picks 2 of 4" .-> E0 & E1 & E2 & E3
-    E0 & E1 & E2 & E3 --> SUM["Weighted sum of the 2 chosen experts"]
-    SUM --> OUT(("+"))
-    SH --> OUT
-    OUT --> Y["MoE output"]
-```
-
-Step by step, for each token:
-
-1. **Router scores.** A linear layer (`256 → 4`, no bias) gives one logit per expert.
-2. **Affinity function.** The logits are turned into affinity scores with
-   `sqrt(softplus(logits))`. This is a simplified version of the affinity function in recent DeepSeek
-   models, used in place of a plain softmax. All scores are positive and grow smoothly.
-3. **Top-K selection.** The 2 experts with the highest affinity are chosen.
-4. **Gate weights.** The 2 chosen scores are divided by their sum, so the gate weights add up to 1.
-5. **Expert computation.** Tokens are grouped by expert. Each expert runs **only on the tokens sent to
-   it** (`torch.where` + `index_select`). The weighted outputs are added back into place with
-   `index_add`. Experts that receive no tokens are skipped, so the computation really is sparse.
-6. **Shared expert.** One extra SwiGLU expert processes **every** token, and its output is added to the
-   routed output. The shared expert learns knowledge every token needs (basic grammar, common patterns),
-   which frees the routed experts to specialize. This idea comes from **DeepSeekMoE**.
-
-```
-MoE(x) = Σ_{i ∈ Top2(x)} g_i(x) · Expert_i(x)  +  SharedExpert(x)
-```
-
-### Load-balancing loss
-
-Without some pressure to balance, a router tends to **collapse**: it sends almost every token to one or
-two experts and the other experts never learn. To prevent this, every MoE layer returns a
-**Switch-Transformer-style auxiliary loss**:
-
-```
-f_i = fraction of Top-K slots assigned to expert i
-P_i = mean router softmax probability for expert i
-aux_loss = num_experts × Σ_i  f_i · P_i
-```
-
-The loss is smallest when tokens and router probability are spread evenly across the experts. The
-6 layers' aux losses are averaged, and the training loss becomes:
-
-```
-loss = cross_entropy(next_token) + 0.01 × aux_loss
-```
-
-With perfectly even routing, `aux_loss ≈ 1.0`. Watch the `aux` value in the training logs: if it stays
-close to 1, the experts are being used evenly.
-
-### Router bookkeeping for inspection
-
-After each forward pass, every MoE layer stores `last_indices` (which experts each token was sent to) and
-`last_weights` (the gate weights). `inspect_router.py` reads these values.
+### Evaluation Metrics
+- **Validation Loss (`2.53`):** Measures cross-entropy prediction error on held-out validation tokens (plus the ~0.01 auxiliary balancing term). Lower values indicate more accurate next-token probability distributions.
+- **Validation Perplexity (`12.5`):** Defined as $\exp(\text{validation loss})$. A perplexity of `12.5` means the model's average uncertainty per next token is equivalent to choosing uniformly among roughly 12–13 candidate tokens out of the 50,257-token vocabulary.
 
 ---
 
-## Training pipeline
+## Installation and Execution
 
-All of this is in `train.py`.
-
-### 1. Data
-
-- Dataset: **TinyStories** (`roneneldan/TinyStories`), short simple English stories written by
-  GPT-3.5/4. Its narrow vocabulary and style make it possible to train a tiny model to write coherent
-  text.
-- Default: the first **100,000 stories**.
-- Each story is tokenized with the **GPT-2 BPE tokenizer** (max 512 tokens per story). An end-of-text
-  token is added after each story.
-- All stories are joined into **one long token stream**, stored as `int32` (half the RAM of `int64`).
-- Split: **95% train / 5% validation**.
-
-### 2. Batching
-
-`get_batch` picks random start positions in the token stream and cuts out windows of `seq_len + 1`
-tokens:
-- `x` = tokens `[i, i+seq_len)` (the input)
-- `y` = tokens `[i+1, i+seq_len+1)` (the same window shifted by one: the next token to predict)
-
-The tokens are converted to `int64` only after they are moved to the GPU.
-
-### 3. Training loop
-
-| Setting | Value |
-|---|---|
-| Optimizer | AdamW (β1 = 0.9, β2 = 0.95, weight decay = 0.1) |
-| Learning rate | 3e-4, constant |
-| Micro-batch | 4 sequences × 256 tokens |
-| Gradient accumulation | 4 steps → **effective batch of 16 sequences (4,096 tokens)** |
-| Optimizer steps | 2,000 (≈ 8.2M tokens seen) |
-| Precision | FP16 autocast + `GradScaler` |
-| Gradient clipping | max norm 1.0 |
-| Loss | Cross-entropy (computed in FP32) + 0.01 × aux loss |
-| Seed | 42 |
-
-Each optimizer step:
-1. Run 4 micro-batches. For each one: forward pass under FP16 autocast, compute the loss, divide it by 4,
-   and call `scaler.scale(loss).backward()`.
-2. Unscale the gradients, clip them to norm 1.0, call `scaler.step(optimizer)`, update the scaler, and
-   zero the gradients.
-3. Every 25 steps, log `lm_loss`, `aux`, and `lr`.
-4. Every `eval_interval` steps (default 250), average the loss over 20 train batches and 20 validation
-   batches, print the validation **perplexity**, and save a checkpoint.
-
-### 4. Checkpoints
-
-Checkpoints are saved to Google Drive (`/content/drive/MyDrive/mini_deepseek_checkpoints/mini_deepseek_moe_t4.pt`)
-so they survive Colab disconnects. Each checkpoint contains:
-- model, optimizer and grad-scaler state
-- the model `config` dictionary, so the generation and inspection scripts can rebuild the same model
-- the step number, the validation loss, and the tokenizer name
-
----
-
-## Fitting into a 16 GB T4
-
-| Technique | What it does |
-|---|---|
-| **FP16 mixed precision** | Activations and matmuls run in half precision. The T4 has Tensor Cores for FP16 but **no bfloat16 support**, so FP16 is used. |
-| **Dynamic loss scaling** (`GradScaler`) | Prevents small FP16 gradients from underflowing to zero. |
-| **FP32 where it matters** | RMSNorm, RoPE, router softmax/affinity, and the cross-entropy loss run in FP32 for numerical stability. |
-| **Gradient checkpointing** | Activations inside each Transformer block are not stored. They are recomputed during the backward pass, trading extra compute for much less memory. It can be turned off with `--no_gradient_checkpointing`. |
-| **Gradient accumulation** | Allows an effective batch of 16 with only 4 sequences in memory at a time. |
-| **Fused attention** | `scaled_dot_product_attention` avoids creating the full attention matrix when an efficient kernel is available. |
-| **int32 token storage** | Halves the host RAM used by the token stream. |
-
----
-
-## Text generation
-
-`generate.py` loads a checkpoint and generates text **autoregressively**:
-
-1. Encode the prompt.
-2. Run the model on the last 256 tokens at most (the context window).
-3. Take the logits for the last position and apply **temperature** (default 0.8) and **top-k
-   filtering** (default 40).
-4. Sample the next token, append it, and repeat until `max_new_tokens` is reached or the model produces
-   the end-of-text token.
-
----
-
-## Inspecting the router
-
-`inspect_router.py` sends one sentence through the trained model and prints, for **every layer and every
-token**, the 2 experts the router chose and their gate weights. The output looks like this (the numbers
-below are only an example):
-
-```
-Transformer layer 1
-            Once -> Expert 2: 0.534, Expert 0: 0.466
-           Ġupon -> Expert 1: 0.512, Expert 3: 0.488
-...
+### 1. Clone the Repository
+```bash
+git clone https://github.com/rajadityaaa/DEEPSEEK.git
+cd DEEPSEEK
 ```
 
-(`Ġ` is how the GPT-2 tokenizer marks a leading space.) Use this to check whether experts specialize, for
-example in punctuation, names, or verbs, and whether routing patterns differ between layers.
+### 2. Install Dependencies
+From `requirements.txt` (`torch>=2.2`, `transformers>=4.45`, `datasets>=2.20`, `numpy`, `tqdm`):
+```bash
+pip install -r requirements.txt
+```
+
+### 3. Train the Model
+> **Note:** `train.py` requires a CUDA-capable GPU and defaults `--save_dir` to `/content/drive/MyDrive/mini_deepseek_checkpoints` (for Google Colab). For local runs, specify `--save_dir ./checkpoints`.
+
+```bash
+# Quick smoke test
+python train.py --num_stories 10000 --max_steps 50 --eval_interval 25 --save_dir ./checkpoints
+
+# Full training run (default hyperparameters)
+python train.py --num_stories 100000 --max_steps 2000 --batch_size 4 --grad_accum 4 --seq_len 256 --save_dir ./checkpoints
+```
+
+### 4. Generate Text
+```bash
+python generate.py \
+  --checkpoint ./checkpoints/mini_deepseek_moe_t4.pt \
+  --prompt "Once upon a time" \
+  --max_new_tokens 100 \
+  --temperature 0.8 \
+  --top_k 40
+```
+
+### 5. Inspect Expert Routing
+```bash
+python inspect_router.py \
+  --checkpoint ./checkpoints/mini_deepseek_moe_t4.pt \
+  --text "I am learning machine learning and Python."
+```
+
+You can also run the full workflow in Google Colab using `Mini_DeepSeek_MoE_T4.ipynb`.
 
 ---
 
-## How to run (Google Colab)
+## Results and Demonstration
 
-You can also open `Mini_DeepSeek_MoE_T4.ipynb` in Colab and run the cells in order.
+### Training Results (Tesla T4, 2,000 Steps)
 
-1. **Runtime → Change runtime type → T4 GPU**, then check the GPU:
-   ```python
-   !nvidia-smi
-   ```
-2. Upload or extract the project to `/content/mini_deepseek_moe_t4` and install the dependencies:
-   ```python
-   %cd /content/mini_deepseek_moe_t4
-   !pip install -r requirements.txt
-   ```
-3. Mount Google Drive so checkpoints are kept:
-   ```python
-   from google.colab import drive
-   drive.mount('/content/drive')
-   ```
-4. **Smoke test** (a few minutes):
-   ```python
-   !python train.py --num_stories 10000 --max_steps 50 --eval_interval 25
-   ```
-5. **Full training run:**
-   ```python
-   !python train.py --num_stories 100000 --max_steps 2000 --batch_size 4 --grad_accum 4 --seq_len 256
-   ```
-6. **Generate text:**
-   ```python
-   !python generate.py --prompt "Once upon a time" --max_new_tokens 100
-   ```
-7. **Inspect routing:**
-   ```python
-   !python inspect_router.py --text "I am learning machine learning and Python."
-   ```
-
-### Command-line options (`train.py`)
-
-| Flag | Default | Meaning |
-|---|---|---|
-| `--num_stories` | 100000 | Number of TinyStories examples to load |
-| `--max_steps` | 2000 | Optimizer steps |
-| `--batch_size` | 4 | Micro-batch size |
-| `--grad_accum` | 4 | Gradient accumulation steps |
-| `--seq_len` | 256 | Context length |
-| `--learning_rate` | 3e-4 | AdamW learning rate |
-| `--eval_interval` | 250 | Evaluate and save every N steps |
-| `--save_interval` | 500 | Save (without evaluating) every N steps |
-| `--save_dir` | `/content/drive/MyDrive/mini_deepseek_checkpoints` | Checkpoint folder |
-| `--no_gradient_checkpointing` | off | Turn off gradient checkpointing (faster, uses more memory) |
-
-### If you run out of CUDA memory
-
-Reduce the micro-batch size first and raise accumulation, which keeps the effective batch at 16:
-
-```python
-!python train.py --num_stories 50000 --max_steps 1000 --batch_size 2 --grad_accum 8 --seq_len 256
-```
-
-If that is still not enough, shorten the context:
-
-```python
-!python train.py --num_stories 50000 --max_steps 1000 --batch_size 2 --grad_accum 8 --seq_len 128
-```
-
----
-
-## Results
-
-The full default run was trained on a Google Colab **Tesla T4** (14.6 GB usable VRAM).
-
-### Run summary
-
-| Item | Value |
-|---|---|
-| Stories loaded | 100,000 |
-| Total tokens | 21,621,154 (≈ 20.5M train / 1.1M validation) |
-| Model parameters | 26,244,608 (26.24M), the same as the count calculated above |
-| Effective batch | 16 sequences × 256 tokens = 4,096 tokens per step |
-| Optimizer steps | 2,000 |
-| Tokens trained on | ≈ 8.2M (≈ 0.4 of one pass over the training data) |
-| **Final validation loss** | **2.53** |
-| **Final validation perplexity** | **12.5** |
-
-### Evaluation over training
-
-| Step | Train loss | Val loss | Val perplexity |
-|---|---|---|---|
+| Step | Train Loss | Validation Loss | Validation Perplexity |
+|---:|---:|---:|---:|
 | 250 | 3.779 | 3.824 | 45.76 |
 | 500 | 3.300 | 3.278 | 26.53 |
 | 750 | 3.005 | 2.844 | 17.18 |
@@ -450,69 +214,36 @@ The full default run was trained on a Google Colab **Tesla T4** (14.6 GB usable 
 | 1750 | 2.568 | 2.554 | 12.85 |
 | **2000** | **2.539** | **2.529** | **12.54** |
 
-Each value is the average of 20 random batches. The loss shown includes the small load-balancing term
-(0.01 × aux ≈ 0.01), so the pure language-modeling loss and perplexity are about 1% lower.
+- **No Overfitting:** Train (`2.539`) and validation (`2.529`) losses remain closely aligned, as the 2,000-step run covers ~8.19M tokens (~0.4 epochs of the 20.5M-token training split).
+- **Balanced Routing:** The auxiliary loss remained near `1.00–1.01` throughout training, indicating even token distribution across all 4 experts without router collapse.
 
-### What the results show
+### Sample Text Generation
+*Pending: Run `generate.py` against a saved checkpoint and record actual generated story samples here.*
 
-- **The model learned quickly.** A completely random guess over 50,257 tokens would give a loss of
-  ln(50,257) ≈ 10.8. By step 25 the loss was already **7.87**, because the model had learned the most
-  common tokens. The loss reached **2.53** by step 2,000.
-  Validation perplexity fell from 45.8 to **12.5**. Perplexity 12.5 means that, on average, the model is
-  about as uncertain as if it were choosing between ~12 equally likely next tokens, out of 50,257.
-- **No overfitting.** Train and validation loss stay close together throughout (2.539 vs 2.529 at the
-  end). This is expected, because the model saw less than half of the training data once.
-- **The router did not collapse.** The `aux` loss started at ~1.04 and stayed between **1.00 and 1.01**
-  for the rest of training. 1.0 is the value for perfectly even routing, so tokens were spread across all
-  4 experts in every layer and no expert was left unused.
-- **Progress was slowing down at the end.** Validation loss barely changed between steps 1,500 and 2,000
-  (12.55 → 12.85 → 12.54). With a constant learning rate, the step-to-step loss also stayed noisy
-  (2.37–2.73). Learning-rate decay, more steps, or more data are the obvious next things to try (see
-  below).
-
-### Possible next experiments
-
-- Add learning-rate warmup and cosine decay, which usually gives a lower final loss for the same number
-  of steps.
-- Train for longer (e.g. 5,000–10,000 steps) to see more of the 21.6M available tokens.
-- Compare against a **dense** baseline (one FFN of the same active size) to measure what MoE adds.
-- Try more experts (e.g. 8 routed, Top-2) to test finer expert specialization.
-
-### Sample generation
-
-Prompt: *"Once upon a time"* (temperature 0.8, top-k 40):
-
-```
-(to be added: output of generate.py)
-```
-
-### Router observations
-
-(to be added: output of inspect_router.py, e.g. whether some experts specialize in punctuation, names, or
-verbs)
+### Expert Routing Visualization
+*Pending: Run `inspect_router.py` against a saved checkpoint and record actual per-layer Top-2 expert assignments and gate weights here.*
 
 ---
 
-## What this project does not implement
+## Limitations and Future Improvements
 
-To be clear about scope, the following parts of the real DeepSeek-V3/V4 systems are **not** implemented:
+### Current Limitations
+- **Small Model Capacity:** At 26.24M parameters (nearly half in the GPT-2 embedding table), representational capacity is limited.
+- **Narrow Dataset & Short Training:** Trained on 100k TinyStories examples for 2,000 steps (~8.19M tokens), limiting generalization outside simple narrative text.
+- **No Production Inference Optimization:** Autoregressive generation in `generate.py` recomputes the full context window at each step without a KV cache.
+- **Simplified Architecture:** Does not implement DeepSeek-V3/V4 features such as Multi-head Latent Attention (MLA), Multi-Token Prediction (MTP), auxiliary-loss-free bias-based load balancing, or distributed expert parallelism.
 
-- Multi-head Latent Attention (MLA) and KV-cache compression
-- The exact DeepSeek-V4 attention variants (CSA/HCA), Lightning Indexer, and mHC
-- Multi-Token Prediction (MTP)
-- Auxiliary-loss-free load balancing with per-expert bias terms (this project uses a Switch-style aux loss)
-- Fine-grained expert segmentation at large scale (hundreds of experts), and expert-parallel distributed training
-- A KV cache for generation: each new token reprocesses the whole context window, which is fine at this size
-- Learning-rate warmup or decay (the learning rate is constant)
+### Future Improvements
+- **Dense vs. MoE Baseline:** Train a parameter-matched or FLOP-matched dense Transformer on the same data to quantify MoE efficiency gains.
+- **Learning Rate Scheduling:** Add linear warmup and cosine decay to reduce step-to-step loss variance and improve final convergence.
+- **Expert Specialization Analysis:** Systematically analyze token-to-expert assignments across parts of speech, punctuation, and syntactic roles.
+- **Training Curve Visualization:** Log step-level metrics and plot loss/perplexity/auxiliary loss curves.
+- **Expanded Evaluation & Scaling:** Evaluate generation quality across diverse prompts and scale training duration and expert counts (e.g., 8 routed experts, Top-2).
 
 ---
 
-## References
+## Credits and Acknowledgements
 
-- DeepSeek-AI, *DeepSeekMoE: Towards Ultimate Expert Specialization in Mixture-of-Experts Language Models* (2024)
-- DeepSeek-AI, *DeepSeek-V3 Technical Report* (2024)
-- Fedus et al., *Switch Transformers: Scaling to Trillion Parameter Models with Simple and Efficient Sparsity* (2021)
-- Su et al., *RoFormer: Enhanced Transformer with Rotary Position Embedding* (2021)
-- Shazeer, *GLU Variants Improve Transformer* (2020)
-- Zhang & Sennrich, *Root Mean Square Layer Normalization* (2019)
-- Eldan & Li, *TinyStories: How Small Can Language Models Be and Still Speak Coherent English?* (2023)
+- **Repository Maintainer:** [rajadityaaa](https://github.com/rajadityaaa) — repository hosting, organization, and technical documentation ([github.com/rajadityaaa/DEEPSEEK](https://github.com/rajadityaaa/DEEPSEEK)).
+- **Original Implementation & Inspiration:** Based on the educational `mini_deepseek_moe_t4` PyTorch implementation (original upstream repository/author not specified in the source files) and inspired by DeepSeek-AI's *DeepSeekMoE* and *DeepSeek-V3* architectures.
+- **Dataset & Tooling:** [TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories) (Eldan & Li, 2023), [PyTorch](https://pytorch.org/), and [Hugging Face Transformers & Datasets](https://huggingface.co/).
